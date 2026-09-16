@@ -109,7 +109,9 @@ let add_data_point chart value =
     chart.points.(pos) <- value;
     { chart with start = (chart.start + 1) mod capacity }
 
-(* Initialize charts based on first data reading and chart specs *)
+(* Initialize charts based on first data reading and chart specs.
+   Returns the reading as well, so the caller can seed the first frame with it
+   rather than reading the data source a second time. *)
 let initialize_charts data_source chart_specs =
   match read_data data_source with
   | Ok values ->
@@ -151,7 +153,7 @@ let initialize_charts data_source chart_specs =
                  })
                chart_specs)
       in
-      Ok charts
+      Ok (charts, values)
   | Error msg -> Error msg
 
 (* Update all charts with new data *)
@@ -318,7 +320,15 @@ let render_ui state (term_width, term_height) =
   let num_charts = Array.length state.charts in
 
   let charts_content =
-    if num_charts = 0 then I.string Style.error "No charts initialized"
+    if num_charts = 0 then
+      (* Fill the chart area so the placeholder does not collapse to one row and
+         make the layout jump once the real charts arrive. *)
+      let placeholder =
+        match state.last_error with
+        | Some _ -> I.string Style.error "No charts initialized"
+        | None -> I.string Style.text "Waiting for first reading..."
+      in
+      I.vsnap chart_area_height placeholder
     else
       (* Calculate optimal grid layout *)
       let layout = calculate_optimal_layout num_charts term_width chart_area_height in
@@ -367,23 +377,37 @@ let run_plotter data_source refresh_interval chart_specs =
   let open Notty_unix in
   (* Initialize state with terminal dimensions *)
   let term = Term.create () in
-  let init_result = initialize_charts data_source chart_specs in
-  let initial_state =
-    match init_result with
-    | Ok charts -> { data_source; refresh_interval; charts; last_error = None }
-    | Error msg -> { data_source; refresh_interval; charts = [||]; last_error = Some msg }
+
+  (* Draw the frame before taking the first reading: reading can block for as
+     long as an --exec command takes, and a blank terminal until it returns is
+     indistinguishable from a hang. *)
+  let starting_state = { data_source; refresh_interval; charts = [||]; last_error = None } in
+  Term.image term (render_ui starting_state (Term.size term));
+
+  (* [pending] is the reading taken during initialisation, used for the first
+     frame so that a slow data source is not read twice before anything shows. *)
+  let initial_state, pending =
+    match initialize_charts data_source chart_specs with
+    | Ok (charts, values) -> ({ starting_state with charts }, Some values)
+    | Error msg -> ({ starting_state with last_error = Some msg }, None)
   in
 
-  let rec event_loop state deadline =
+  let rec event_loop state deadline pending =
     let now = Unix.gettimeofday () in
     let size = Term.size term in
+    let due = deadline <= now in
 
     (* Check if it's time to update data *)
     let updated_state, new_deadline =
-      if deadline <= now then
+      if due then
         let current_width, current_height = size in
+        let reading =
+          match pending with
+          | Some values -> Ok values
+          | None -> read_data state.data_source
+        in
         let updated_state =
-          match read_data state.data_source with
+          match reading with
           | Ok new_values ->
               let num_charts = Array.length state.charts in
               let chart_area_height = current_height - 6 in
@@ -395,6 +419,7 @@ let run_plotter data_source refresh_interval chart_specs =
         (updated_state, now +. refresh_interval)
       else (state, deadline)
     in
+    let pending = if due then None else pending in
 
     (* Render current state *)
     Term.image term (render_ui updated_state size);
@@ -409,16 +434,16 @@ let run_plotter data_source refresh_interval chart_specs =
         ()
     | `Key (`ASCII 'r', []) ->
         (* Force refresh - set deadline to now *)
-        event_loop updated_state now
+        event_loop updated_state now pending
     | `Resize _ ->
         (* Handle terminal resize - layout will be recalculated on next render *)
-        event_loop updated_state new_deadline
-    | `Timer -> event_loop updated_state new_deadline
-    | _ -> event_loop updated_state new_deadline
+        event_loop updated_state new_deadline pending
+    | `Timer -> event_loop updated_state new_deadline pending
+    | _ -> event_loop updated_state new_deadline pending
   in
 
   let start_time = Unix.gettimeofday () in
-  event_loop initial_state start_time;
+  event_loop initial_state start_time pending;
   Term.release term
 
 open Cmdliner
