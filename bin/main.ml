@@ -161,20 +161,22 @@ let update_charts charts new_rows chart_width =
   let current_row = if Array.length new_rows > 0 then new_rows.(0) else [||] in
   Array.map
     (fun chart ->
-      let base_chart =
-        try
-          let computed_value = Expr.eval chart.expression current_row new_rows in
-          add_data_point chart computed_value
-        with
-        | _ -> chart
+      (* Resize buffer if terminal width changed, before adding the new point.
+         Charts start with an empty buffer, so this also allocates it in time for
+         the very first reading to be recorded rather than dropped. *)
+      let sized_chart =
+        if Array.length chart.points <> histogram_width then (
+          let new_points = Array.create_float histogram_width in
+          let extracted_data = extract_chart_values chart histogram_width in
+          if Array.length extracted_data > 0 then Array.blit extracted_data 0 new_points 0 (Array.length extracted_data);
+          { chart with points = new_points; start = 0; count = Array.length extracted_data })
+        else chart
       in
-      (* Resize buffer if terminal width changed *)
-      if Array.length chart.points <> histogram_width then (
-        let new_points = Array.create_float histogram_width in
-        let extracted_data = extract_chart_values base_chart histogram_width in
-        if Array.length extracted_data > 0 then Array.blit extracted_data 0 new_points 0 (Array.length extracted_data);
-        { base_chart with points = new_points; start = 0; count = Array.length extracted_data })
-      else base_chart)
+      try
+        let computed_value = Expr.eval sized_chart.expression current_row new_rows in
+        add_data_point sized_chart computed_value
+      with
+      | _ -> sized_chart)
     charts
 
 (* Create centered empty lines for charts with no data *)
@@ -207,7 +209,7 @@ let create_braille_histogram values chart_type colour width height =
 
       (* Create Notty image *)
       let image = I.vcat @@ List.map (fun line -> I.string (Style.chart_content colour) line) histogram_lines in
-      (display_values.(0), min_val, max_val, image)
+      (display_values.(Array.length display_values - 1), min_val, max_val, image)
 
 (* Layout calculation for optimal chart arrangement *)
 type layout = {
