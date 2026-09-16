@@ -7,8 +7,8 @@ maintainer: ["Mark Elvers <mark.elvers@tunbury.org>"]
 authors: ["Mark Elvers <mark.elvers@tunbury.org>"]
 license: "MIT"
 tags: ["tui" "terminal" "plotting" "data-visualization" "notty"]
-homepage: "https://github.com/mtelvers/mless"
-bug-reports: "https://github.com/mtelvers/mless/issues"
+homepage: "https://github.com/mtelvers/terminal-plotter"
+bug-reports: "https://github.com/mtelvers/terminal-plotter/issues"
 depends: [
   "dune" {>= "3.19"}
   "ocaml"
@@ -32,5 +32,5 @@ build: [
     "@doc" {with-doc}
   ]
 ]
-dev-repo: "git+https://github.com/mtelvers/mless.git"
+dev-repo: "git+https://github.com/mtelvers/terminal-plotter.git"
 x-maintenance-intent: ["(latest)"]
