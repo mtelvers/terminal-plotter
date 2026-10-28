@@ -150,6 +150,14 @@ let parse_chart_spec spec =
   | [ label; expr_str ] -> (Some label, tokenize expr_str |> parse_tokens)
   | _ -> failwith ("Invalid chart specification: " ^ spec)
 
+(* Drop a "key=" label from a data field, so "total=341" reads as 341 and
+   "rootfs=14/170" as the fraction. Applied to data only, never to chart
+   specifications, so the expression grammar is unchanged. *)
+let strip_label part =
+  match String.rindex_opt part '=' with
+  | Some i -> String.sub part (i + 1) (String.length part - i - 1)
+  | None -> part
+
 (* Parse line-by-line data into 2D numeric array *)
 let parse_numeric_values lines =
   let parsed_rows =
@@ -159,7 +167,7 @@ let parse_numeric_values lines =
         List.fold_left
           (fun acc part ->
             try
-              let tokens = tokenize part in
+              let tokens = tokenize (strip_label part) in
               let expr = parse_tokens tokens in
               let value = eval expr [||] [||] in
               value :: acc
