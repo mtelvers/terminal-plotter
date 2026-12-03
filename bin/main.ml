@@ -372,17 +372,140 @@ let get_event_with_timeout ~delay term =
     | _ :: _, _, _ -> (Term.event term :> event_type)
     | exception Unix_error (EINTR, _, _) -> (Term.event term :> event_type)
 
+(* Heap sizing and optional memory diagnostics.
+
+   A plotter is left running for weeks, so unbounded growth matters. Drawing one
+   80x25 frame allocates about 390 kB, and at OCaml's default space_overhead of
+   120 the major GC is lazy enough that it keeps claiming new pools rather than
+   finishing a cycle and reusing the free ones. A swept pool goes back on the
+   runtime's free list still mapped - only compaction unmaps it - so RSS is a
+   high water mark that never falls. One instance here reached 10.1 GiB over
+   29.7 days, around 450 MB a day, with the terminal never once resized and no
+   input or read errors. It is not a leak: live_words does not move.
+
+   Lowering space_overhead makes each promoted word pay for more marking and
+   sweeping, so cycles are shorter and fewer pools are ever claimed at once.
+   Measured with everything else held equal, 120 and 80 both climbed steadily
+   while 40 settled within a minute and returned the same RSS for the following
+   90 minutes, with no measurable difference in CPU. Compaction bounds it too,
+   but only after the fact and with a pause, so the heap setting is preferred
+   and the timer is off by default.
+
+   TERMINAL_PLOTTER_SPACE_OVERHEAD  major heap slack, % (0 leaves the default)
+   TERMINAL_PLOTTER_COMPACT_SECS    seconds between compactions (0 disables)
+   TERMINAL_PLOTTER_LOG             path for the diagnostic log, or 1 for the
+                                    default ~/.terminal-plotter-memory.log
+   TERMINAL_PLOTTER_RSS_STEP        kB of growth that triggers a log line *)
+
+let env_int name default =
+  match Sys.getenv_opt name with
+  | Some s -> ( try int_of_string s with _ -> default)
+  | None -> default
+
+let compact_secs = float_of_int (env_int "TERMINAL_PLOTTER_COMPACT_SECS" 0)
+let space_overhead = env_int "TERMINAL_PLOTTER_SPACE_OVERHEAD" 40
+
+let set_space_overhead () = if space_overhead > 0 then Gc.set { (Gc.get ()) with Gc.space_overhead }
+let rss_step_kb = env_int "TERMINAL_PLOTTER_RSS_STEP" 256
+
+let log_path =
+  match Sys.getenv_opt "TERMINAL_PLOTTER_LOG" with
+  | None | Some "" | Some "0" -> None
+  | Some "1" -> ( try Some (Filename.concat (Sys.getenv "HOME") ".terminal-plotter-memory.log") with Not_found -> None)
+  | Some path -> Some path
+
+(* Reading /proc/self/status costs a file open, so only sample it every so many
+   refreshes rather than on every one. *)
+let rss_check_every = 64
+
+let frames = ref 0
+let resize_events = ref 0
+let key_events = ref 0
+let read_errors = ref 0
+
+let rss_kb () =
+  try
+    In_channel.with_open_text "/proc/self/status" @@ fun ic ->
+    let rec find () =
+      match In_channel.input_line ic with
+      | None -> -1
+      | Some line when String.starts_with ~prefix:"VmRSS:" line -> ( try Scanf.sscanf line "VmRSS: %d" Fun.id with _ -> -1)
+      | Some _ -> find ()
+    in
+    find ()
+  with
+  | _ -> -1
+
+(* Gc.stat walks the heap, so it is only called for a line about to be written,
+   and only when logging is switched on at all. *)
+let log_line reason (w, h) rss =
+  let t = Unix.localtime (Unix.gettimeofday ()) in
+  let g = Gc.stat () in
+  let q = Gc.quick_stat () in
+  Printf.sprintf
+    "%04d-%02d-%02d %02d:%02d:%02d  %-12s size=%dx%d  rss=%d kB  frames=%d heap_w=%d live_w=%d free_w=%d frag=%d minor_gc=%d major_gc=%d compact=%d  resizes=%d keys=%d read_errors=%d\n"
+    (t.Unix.tm_year + 1900) (t.Unix.tm_mon + 1) t.Unix.tm_mday t.Unix.tm_hour t.Unix.tm_min t.Unix.tm_sec reason w h rss !frames g.Gc.heap_words
+    g.Gc.live_words g.Gc.free_words g.Gc.fragments q.Gc.minor_collections q.Gc.major_collections q.Gc.compactions !resize_events !key_events !read_errors
+
+let log_sample reason size rss =
+  match log_path with
+  | None -> ()
+  | Some path -> (
+      try Out_channel.with_open_gen [ Open_append; Open_creat ] 0o644 path @@ fun oc -> Out_channel.output_string oc (log_line reason size rss) with
+      | _ -> ())
+
+let last_size = ref (-1, -1)
+let last_logged_rss = ref 0
+let last_compact = ref 0.
+
+let compact_now reason =
+  Gc.compact ();
+  let rss = rss_kb () in
+  last_logged_rss := rss;
+  last_compact := Unix.gettimeofday ();
+  log_sample reason !last_size rss
+
+(* SIGUSR1 compacts on demand, so a running plotter can be asked how much of its
+   RSS is heap slack without waiting for the timer: kill -USR1 <pid> *)
+let install_compact_signal () =
+  try Sys.set_signal Sys.sigusr1 (Sys.Signal_handle (fun _ -> compact_now "compact-usr1")) with
+  | _ -> ()
+
+(* Read the terminal size, compacting on schedule and recording growth. *)
+let current_size term =
+  let size = Notty_unix.Term.size term in
+  incr frames;
+  let now = Unix.gettimeofday () in
+  if size <> !last_size then (
+    let reason = if !last_size = (-1, -1) then "start" else "resize" in
+    last_size := size;
+    let rss = rss_kb () in
+    last_logged_rss := rss;
+    log_sample reason size rss)
+  else if compact_secs > 0. && now -. !last_compact >= compact_secs then (
+    last_size := size;
+    compact_now "compact-timer")
+  else if !frames mod rss_check_every = 0 then (
+    let rss = rss_kb () in
+    if rss - !last_logged_rss >= rss_step_kb then (
+      last_logged_rss := rss;
+      log_sample "rss-step" size rss));
+  size
+
 (* Main event loop *)
 let run_plotter data_source refresh_interval chart_specs =
   let open Notty_unix in
   (* Initialize state with terminal dimensions *)
   let term = Term.create () in
+  set_space_overhead ();
+  install_compact_signal ();
+  last_compact := Unix.gettimeofday ();
 
   (* Draw the frame before taking the first reading: reading can block for as
      long as an --exec command takes, and a blank terminal until it returns is
      indistinguishable from a hang. *)
   let starting_state = { data_source; refresh_interval; charts = [||]; last_error = None } in
-  Term.image term (render_ui starting_state (Term.size term));
+  Term.image term (render_ui starting_state (current_size term));
 
   (* [pending] is the reading taken during initialisation, used for the first
      frame so that a slow data source is not read twice before anything shows. *)
@@ -394,7 +517,7 @@ let run_plotter data_source refresh_interval chart_specs =
 
   let rec event_loop state deadline pending =
     let now = Unix.gettimeofday () in
-    let size = Term.size term in
+    let size = current_size term in
     let due = deadline <= now in
 
     (* Check if it's time to update data *)
@@ -414,7 +537,9 @@ let run_plotter data_source refresh_interval chart_specs =
               let layout = calculate_optimal_layout num_charts current_width chart_area_height in
               let updated_charts = update_charts state.charts new_values layout.chart_width in
               { state with charts = updated_charts; last_error = None }
-          | Error msg -> { state with last_error = Some msg }
+          | Error msg ->
+              incr read_errors;
+              { state with last_error = Some msg }
         in
         (updated_state, now +. refresh_interval)
       else (state, deadline)
@@ -434,12 +559,18 @@ let run_plotter data_source refresh_interval chart_specs =
         ()
     | `Key (`ASCII 'r', []) ->
         (* Force refresh - set deadline to now *)
+        incr key_events;
         event_loop updated_state now pending
     | `Resize _ ->
-        (* Handle terminal resize - layout will be recalculated on next render *)
+        (* Handle terminal resize - layout will be recalculated on next render.
+           Counted even when Term.size is unchanged, so a SIGWINCH storm that
+           never alters the geometry is still visible in the log. *)
+        incr resize_events;
         event_loop updated_state new_deadline pending
     | `Timer -> event_loop updated_state new_deadline pending
-    | _ -> event_loop updated_state new_deadline pending
+    | _ ->
+        incr key_events;
+        event_loop updated_state new_deadline pending
   in
 
   let start_time = Unix.gettimeofday () in
